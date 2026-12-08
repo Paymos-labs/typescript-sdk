@@ -48,12 +48,14 @@ export class InvoicesResource {
   async *iterate(params: ListInvoicesParams = {}, maxPages = 100): AsyncGenerator<InvoiceListItem> {
     assertMaxPages(maxPages);
     let cursor = params.cursor;
+    const seen = new Set<string>(cursor ? [cursor] : []);
     for (let pageNumber = 0; pageNumber < maxPages; pageNumber += 1) {
       const page = await this.list(cursor === undefined ? params : { ...params, cursor });
       yield* page.items;
       const next = page.nextCursor || undefined;
       if (next === undefined) return;
-      if (next === cursor) throw new Error("Paymos API returned the same pagination cursor twice.");
+      if (seen.has(next)) throw new Error("Paymos API returned the same pagination cursor twice.");
+      seen.add(next);
       cursor = next;
     }
   }
@@ -92,12 +94,14 @@ export class WithdrawalsResource {
   async *iterate(params: ListWithdrawalsParams = {}, maxPages = 100): AsyncGenerator<WithdrawalListItem> {
     assertMaxPages(maxPages);
     let cursor = params.cursor;
+    const seen = new Set<string>(cursor ? [cursor] : []);
     for (let pageNumber = 0; pageNumber < maxPages; pageNumber += 1) {
       const page = await this.list(cursor === undefined ? params : { ...params, cursor });
       yield* page.items;
       const next = page.nextCursor || undefined;
       if (next === undefined) return;
-      if (next === cursor) throw new Error("Paymos API returned the same pagination cursor twice.");
+      if (seen.has(next)) throw new Error("Paymos API returned the same pagination cursor twice.");
+      seen.add(next);
       cursor = next;
     }
   }
@@ -165,12 +169,14 @@ export class PaymentChannelsResource {
   async *iterate(params: ListPaymentChannelsParams = {}, maxPages = 100): AsyncGenerator<PaymentChannel> {
     assertMaxPages(maxPages);
     let cursor = params.cursor;
+    const seen = new Set<string>(cursor ? [cursor] : []);
     for (let pageNumber = 0; pageNumber < maxPages; pageNumber += 1) {
       const page = await this.list(cursor === undefined ? params : { ...params, cursor });
       yield* page.items;
       const next = page.nextCursor || undefined;
       if (next === undefined) return;
-      if (next === cursor) throw new Error("Paymos API returned the same pagination cursor twice.");
+      if (seen.has(next)) throw new Error("Paymos API returned the same pagination cursor twice.");
+      seen.add(next);
       cursor = next;
     }
   }

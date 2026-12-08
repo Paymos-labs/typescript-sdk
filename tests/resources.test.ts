@@ -258,4 +258,34 @@ describe("resource routes", () => {
     expect(JSON.stringify(dynamicProductA)).toBe(snapshotA);
     expect(JSON.stringify(dynamicProductB)).toBe(snapshotB);
   });
+
+  it("rejects non-adjacent A -> B -> A pagination cursor cycles", async () => {
+    const pages = [
+      { items: [{ invoice_id: "inv_1" }], next_cursor: "cur_a" },
+      { items: [{ invoice_id: "inv_2" }], next_cursor: "cur_b" },
+      { items: [{ invoice_id: "inv_3" }], next_cursor: "cur_a" },
+    ];
+    let calls = 0;
+    const fetchMock = vi.fn(async () => {
+      const page = pages[calls++];
+      return new Response(JSON.stringify(page), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const client = new Paymos({
+      apiKey: "pk_test_key",
+      apiSecret: "sk_test_secret",
+      fetch: fetchMock,
+      retry: false,
+    });
+
+    await expect(async () => {
+      for await (const _ of client.invoices.iterate({}, 10)) {
+        // consume until cycle error
+      }
+    }).rejects.toThrow(/pagination cursor/i);
+    expect(calls).toBe(3);
+  });
 });
