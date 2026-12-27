@@ -96,7 +96,7 @@ for (const item of cartInvoice.order.products ?? []) {
 
 ## 幂等性
 
-`invoices.create` 和 `withdrawals.create` 使用请求中的 `externalOrderId` 作为幂等键；`paymentChannels.create` 则使用 `(projectId, externalId)` 作为幂等键。使用相同的 `externalOrderId` 重复请求同一接口会返回已存在的资源，而不会创建重复单据。SDK 绝不会替你自动重试这类 POST 请求，因此遇到结果未知的故障（超时、连接中断、发送后进程崩溃）时，应使用**同一个** `externalOrderId` 重新发起调用。
+`invoices.create` 和 `withdrawals.create` 使用请求中的 `externalOrderId` 作为幂等键；`paymentChannels.create` 则使用 `(projectId, externalId)` 作为幂等键。对于 `withdrawals.create`，重放时会严格校验参数：使用相同的 `externalOrderId` 且参数完全一致时返回 HTTP `200`、`Idempotent-Replayed: true` 响应头以及原提现记录；若参数不一致则抛出 `ConflictError`（`409 withdrawal_idempotency_conflict`），可通过 `error.existingWithdrawalId` 和 `error.conflictingFields` 获取详情。SDK 绝不会替你自动重试这类 POST 请求，因此遇到结果未知的故障（超时、连接中断、发送后进程崩溃）时，应使用**同一个** `externalOrderId` 重新发起调用。
 
 请为每笔逻辑订单使用 `externalOrderId(prefix)` 生成一次幂等键，在首次调用前将其持久化，并在该订单的整个生命周期中始终复用。若在重试同一订单时重新生成新键，会绕过幂等保护并创建第二笔操作——对于提现而言，这将导致重复出款。
 
@@ -167,25 +167,73 @@ async function creditDeposit(deposit: PaymentChannelDeposit): Promise<void> {
 - `minimumDeposit` 缺失表示“当前暂时无法报价最小充值额”，绝不等于“没有最小额度”。将缺失当作 0 处理会导致商户放行低于实时最小额的充值，从而无法入账。
 - `nextCursor` **永远**不为空，即便当前页没有任何记录也是如此。请保存该游标并在下次轮询时传入。切勿像 `invoices.iterate` 那样循环直到游标为 `null`：这种写法要么陷入死循环，要么在遇到第一个空页时就停下，导致商户对账悄悄滞后。`confirmedFrom` 仅用于首次轮询的下界；此后恢复进度一律依赖持久化保存的游标。
 
+## 目录查询、汇率与项目支付方式
+
+```ts
+// 公开资产与网络目录 — GET /v1/catalog（不发送 API 密钥或 HMAC 请求头）
+const catalog = await paymos.catalog.get();
+
+// 实时汇率 — GET /v1/rates（支持 pk_ 或 rk_ 密钥）
+const rates = await paymos.rates.get({
+  currency: ["USDT", "USDC"],
+  fiat: ["USD", "EUR"],
+});
+
+// 项目支付方式与 paymentWindowSeconds — GET /v1/projects/{project_id}/payment-methods（需要 pk_ 密钥）
+const methods = await paymos.projects.paymentMethods("prj_xxxxxxxxxxxx");
+console.log(methods.paymentWindowSeconds, methods.items.length);
+```
+
 ## 提现与余额
 
 ```ts
+import { ConflictError } from "@paymos/sdk";
+
+// 查询可用提现网络、最低限额、手续费与账户限额（需要出款密钥 rk_）
+const options = await paymos.withdrawals.options();
+
+// 提现前无状态预估手续费、warm/cold 地址状态与阻断项
+const estimate = await paymos.withdrawals.estimate({
+  currency: "USDT",
+  network: "TRC20",
+  destinationAddress: "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7",
+  amount: "50.00",
+});
+console.log(estimate.fee, estimate.destinationState, estimate.totalDebit, estimate.blockers);
+
 // Same rule as invoices: one stable key per payout, persisted before the call.
 const payoutId = externalOrderId("payout");
 await persistPayoutKey(payoutId);
 
-const withdrawal = await paymos.withdrawals.create({
-  destinationAddress: "TRX...whitelisted...address",
-  network: "TRC20",
-  currency: "USDT",
-  amount: "50.00",
-  externalOrderId: payoutId,
-});
+try {
+  const withdrawal = await paymos.withdrawals.create({
+    destinationAddress: "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7",
+    network: "TRC20",
+    currency: "USDT",
+    amount: "50.00",
+    externalOrderId: payoutId,
+    maxFee: "2.00", // 可选手续费上限
+  });
+  console.log(withdrawal.withdrawalId);
+} catch (error) {
+  if (error instanceof ConflictError) {
+    if (error.code === "withdrawal_fee_exceeded") {
+      console.error(error.actualFee, error.maxFee);
+    } else if (error.code === "withdrawal_idempotency_conflict") {
+      console.error(error.existingWithdrawalId, error.conflictingFields);
+    }
+  }
+  throw error;
+}
+
+// 广播上链后，提现列表条目包含可选的 txHash 与 explorerUrl
+const page = await paymos.withdrawals.list({ status: ["completed"], limit: 20 });
+for (const item of page.items) console.log(item.withdrawalId, item.txHash, item.explorerUrl);
 
 const balances = await paymos.balances.get();
 ```
 
-提现必须使用出款密钥（Payout key，`rk_test_...` 或 `rk_live_...`），且目标地址须提前加入白名单。
+提现必须使用出款密钥（Payout key，`rk_test_...` 或 `rk_live_...`）。在「余额」页的可选地址白名单关闭期间，正式环境 `rk_live_*` 密钥须配置 IP 白名单（开启地址白名单后，目标地址须已在白名单中）。传入 `maxFee` 可防止手续费超限（`409 withdrawal_fee_exceeded`，携带 `error.actualFee` 与 `error.maxFee`）。
 
 ## Webhook 签名验证
 

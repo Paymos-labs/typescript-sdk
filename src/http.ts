@@ -36,28 +36,41 @@ export class HttpClient {
     this.options = normalizeOptions(options);
   }
 
-  async request<T>(method: string, path: string, payload?: unknown, query = ""): Promise<T> {
+  async request<T>(
+    method: string,
+    path: string,
+    payload?: unknown,
+    query = "",
+    authenticated = true,
+  ): Promise<T> {
     const body = payload === undefined ? "" : JSON.stringify(toWire(payload));
     const url = `${this.options.baseUrl}${path}${query}`;
     let attempt = 0;
 
     while (true) {
-      const timestamp = Math.floor(this.options.clock() / 1000).toString();
       const headers = new Headers({
-        Authorization: authorizationHeader(
-          this.options.apiKey,
-          this.options.apiSecret,
-          timestamp,
-          method,
-          path,
-          query,
-          body,
-        ),
-        "X-Request-Timestamp": timestamp,
-        "Content-Type": "application/json",
         Accept: "application/json",
         "User-Agent": `paymos-typescript/${SDK_VERSION}`,
       });
+      if (authenticated) {
+        const timestamp = Math.floor(this.options.clock() / 1000).toString();
+        headers.set(
+          "Authorization",
+          authorizationHeader(
+            this.options.apiKey,
+            this.options.apiSecret,
+            timestamp,
+            method,
+            path,
+            query,
+            body,
+          ),
+        );
+        headers.set("X-Request-Timestamp", timestamp);
+        headers.set("Content-Type", "application/json");
+      } else if (body !== "") {
+        headers.set("Content-Type", "application/json");
+      }
 
       // One deadline spans the whole attempt: send, status inspection and body read. A server that
       // flushes the headers and then stalls the body is cut off at the same timeout as a stalled

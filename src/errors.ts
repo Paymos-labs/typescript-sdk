@@ -40,6 +40,24 @@ export class ApiError extends PaymosError {
     return this.problem?.errors ?? [];
   }
 
+  get actualFee(): string | null {
+    return typeof this.problem?.actualFee === "string" ? this.problem.actualFee : null;
+  }
+
+  get maxFee(): string | null {
+    return typeof this.problem?.maxFee === "string" ? this.problem.maxFee : null;
+  }
+
+  get existingWithdrawalId(): string | null {
+    return typeof this.problem?.existingWithdrawalId === "string" ? this.problem.existingWithdrawalId : null;
+  }
+
+  get conflictingFields(): readonly string[] {
+    return Array.isArray(this.problem?.conflictingFields)
+      ? this.problem.conflictingFields.filter((value): value is string => typeof value === "string")
+      : [];
+  }
+
   get retryAfterSeconds(): number | null {
     const value = this.headers.get("retry-after");
     if (!value) return null;

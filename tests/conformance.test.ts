@@ -1,11 +1,18 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { apiErrorFromResponse, authorizationHeader, buildQuery, Paymos, WebhookVerifier } from "../src/index.js";
+import {
+  apiErrorFromResponse,
+  authorizationHeader,
+  buildQuery,
+  ConflictError,
+  Paymos,
+  WebhookVerifier,
+} from "../src/index.js";
 
 const contract = JSON.parse(
   readFileSync(new URL("../conformance/contract.json", import.meta.url), "utf8"),
 ) as {
-  resources: Record<string, unknown[]>;
+  resources: Record<string, Array<{ method: string; path: string; operation: string }>>;
   vectors: {
     post_signing: SigningVector & { authorization: string };
     post_empty_body_signing: SigningVector & { authorization: string };
@@ -21,7 +28,11 @@ const contract = JSON.parse(
     problem_details: {
       flat: Record<string, unknown>;
       multi: Record<string, unknown> & { errors: Array<Record<string, unknown>> };
+      withdrawal_fee_exceeded: Record<string, unknown>;
+      withdrawal_idempotency_conflict: Record<string, unknown>;
     };
+    catalog: { get: { method: string; path: string; response: Record<string, unknown> } };
+    projects: { payment_methods: { method: string; path: string; response: Record<string, unknown> } };
   };
 };
 
@@ -102,10 +113,50 @@ describe("shared SDK conformance", () => {
   });
 
   it("pins the complete operation count", () => {
-    expect(Object.values(contract.resources).flat()).toHaveLength(25);
+    expect(Object.values(contract.resources).flat()).toHaveLength(30);
   });
 
-  it("keeps top-level problem code authoritative", () => {
+  it("calls GET /v1/catalog anonymously and substitutes {project_id} with URL encoding", async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify(contract.vectors.catalog.get.response), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(contract.vectors.projects.payment_methods.response), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }));
+    const clock = vi.fn(() => 1_700_000_000_000);
+    const client = new Paymos({
+      apiKey: "pk_test_key",
+      apiSecret: "sk_test_secret",
+      fetch: fetchMock,
+      clock,
+      retry: false,
+    });
+
+    const catalog = await client.catalog.get();
+    expect(catalog.minInvoiceUsd).toBe("1.00");
+    expect(clock).not.toHaveBeenCalled();
+
+    const [catalogUrl, catalogInit] = fetchMock.mock.calls[0]!;
+    expect(catalogUrl).toBe("https://api.paymos.io/v1/catalog");
+    const catalogHeaders = new Headers(catalogInit?.headers);
+    expect(catalogHeaders.get("authorization")).toBeNull();
+    expect(catalogHeaders.get("x-request-timestamp")).toBeNull();
+
+    const methods = await client.projects.paymentMethods("prj/a ?");
+    expect(methods.projectId).toBe("prj_1");
+    expect(clock).toHaveBeenCalledTimes(1);
+
+    const [methodsUrl, methodsInit] = fetchMock.mock.calls[1]!;
+    expect(methodsUrl).toBe("https://api.paymos.io/v1/projects/prj%2Fa%20%3F/payment-methods");
+    const methodsHeaders = new Headers(methodsInit?.headers);
+    expect(methodsHeaders.get("authorization")).toMatch(/^HMAC-SHA256 pk_test_key:/);
+    expect(methodsHeaders.get("x-request-timestamp")).toBe("1700000000");
+  });
+
+  it("keeps top-level problem code authoritative and surfaces 409 withdrawal extensions", () => {
     const vector = contract.vectors.problem_details.multi;
     const error = apiErrorFromResponse(400, JSON.stringify(vector), new Headers());
 
@@ -116,5 +167,33 @@ describe("shared SDK conformance", () => {
     expect(error.code).toBe("validation_failed");
     expect(error.field).toBeNull();
     expect(error.errors[0]?.code).toBe("field_required");
+    expect(error.actualFee).toBeNull();
+    expect(error.maxFee).toBeNull();
+    expect(error.existingWithdrawalId).toBeNull();
+    expect(error.conflictingFields).toEqual([]);
+
+    const feeError = apiErrorFromResponse(
+      409,
+      JSON.stringify(contract.vectors.problem_details.withdrawal_fee_exceeded),
+      new Headers(),
+    );
+    expect(feeError).toBeInstanceOf(ConflictError);
+    expect(feeError.code).toBe("withdrawal_fee_exceeded");
+    expect(feeError.actualFee).toBe("1.7");
+    expect(feeError.maxFee).toBe("1.0");
+    expect(feeError.existingWithdrawalId).toBeNull();
+    expect(feeError.conflictingFields).toEqual([]);
+
+    const conflictError = apiErrorFromResponse(
+      409,
+      JSON.stringify(contract.vectors.problem_details.withdrawal_idempotency_conflict),
+      new Headers(),
+    );
+    expect(conflictError).toBeInstanceOf(ConflictError);
+    expect(conflictError.code).toBe("withdrawal_idempotency_conflict");
+    expect(conflictError.existingWithdrawalId).toBe("wdr_74BPZFhr9qy9Uz2fbRkdJX");
+    expect(conflictError.conflictingFields).toEqual(["amount", "network"]);
+    expect(conflictError.actualFee).toBeNull();
+    expect(conflictError.maxFee).toBeNull();
   });
 });

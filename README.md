@@ -98,10 +98,13 @@ for (const item of cartInvoice.order.products ?? []) {
 
 `invoices.create` and `withdrawals.create` use the request's `externalOrderId` as the
 idempotency key; `paymentChannels.create` uses (`projectId`, `externalId`) the same way.
-Calling the same endpoint again with the same `externalOrderId` returns the existing
-resource instead of creating a duplicate. The SDK never retries these POSTs for you, so
-an unknown outcome — timeout, dropped connection, crash after send — is resolved by
-calling again with the **same** `externalOrderId`.
+For `withdrawals.create`, parameters are strictly validated on replay: repeating the
+same `externalOrderId` with identical parameters returns HTTP `200` with
+`Idempotent-Replayed: true` and the existing withdrawal, whereas changing parameters under
+the same `externalOrderId` throws `ConflictError` (`409 withdrawal_idempotency_conflict`)
+with `error.existingWithdrawalId` and `error.conflictingFields`. The SDK never retries
+these POSTs for you, so an unknown outcome — timeout, dropped connection, crash after
+send — is resolved by calling again with the **same** `externalOrderId`.
 
 Mint a key once per logical order with `externalOrderId(prefix)`, persist it before the
 first call, and reuse it for that order's lifetime. Generating a fresh key for a rerun of
@@ -177,25 +180,73 @@ Four things that bite an integrator who guesses:
 - An absent `minimumDeposit` means "we cannot quote a minimum right now", not "there is no minimum". Treating absent as zero is how a merchant accepts a deposit that lands below the live minimum and is never credited.
 - `nextCursor` is **never** empty, not even on a page with no items. Store it and resume from it on the next poll. Do not loop until it is null the way you would with `invoices.iterate`: that loop either spins forever or, worse, stops on the first quiet page and leaves the merchant's reconciliation silently behind. `confirmedFrom` is only the first poll's lower bound — after that the stored cursor is the resume mechanism.
 
+## Discovery and exchange rates
+
+```ts
+// Public asset and network catalog — GET /v1/catalog (no API key / HMAC headers sent)
+const catalog = await paymos.catalog.get();
+
+// Exchange rates — GET /v1/rates (Payment pk_ or Payout rk_ key)
+const rates = await paymos.rates.get({
+  currency: ["USDT", "USDC"],
+  fiat: ["USD", "EUR"],
+});
+
+// Project payment methods and paymentWindowSeconds — GET /v1/projects/{project_id}/payment-methods (pk_ key)
+const methods = await paymos.projects.paymentMethods("prj_xxxxxxxxxxxx");
+console.log(methods.paymentWindowSeconds, methods.items.length);
+```
+
 ## Withdrawals and balances
 
 ```ts
+import { ConflictError } from "@paymos/sdk";
+
+// Inspect available networks, minimums, fees, and limits (Payout rk_ key)
+const options = await paymos.withdrawals.options();
+
+// Stateless fee and warm/cold destination estimate before creating a payout
+const estimate = await paymos.withdrawals.estimate({
+  currency: "USDT",
+  network: "TRC20",
+  destinationAddress: "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7",
+  amount: "50.00",
+});
+console.log(estimate.fee, estimate.destinationState, estimate.totalDebit, estimate.blockers);
+
 // Same rule as invoices: one stable key per payout, persisted before the call.
 const payoutId = externalOrderId("payout");
 await persistPayoutKey(payoutId);
 
-const withdrawal = await paymos.withdrawals.create({
-  destinationAddress: "TRX...whitelisted...address",
-  network: "TRC20",
-  currency: "USDT",
-  amount: "50.00",
-  externalOrderId: payoutId,
-});
+try {
+  const withdrawal = await paymos.withdrawals.create({
+    destinationAddress: "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7",
+    network: "TRC20",
+    currency: "USDT",
+    amount: "50.00",
+    externalOrderId: payoutId,
+    maxFee: "2.00", // optional fee ceiling
+  });
+  console.log(withdrawal.withdrawalId);
+} catch (error) {
+  if (error instanceof ConflictError) {
+    if (error.code === "withdrawal_fee_exceeded") {
+      console.error(error.actualFee, error.maxFee);
+    } else if (error.code === "withdrawal_idempotency_conflict") {
+      console.error(error.existingWithdrawalId, error.conflictingFields);
+    }
+  }
+  throw error;
+}
+
+// Withdrawal list items include optional txHash and explorerUrl once broadcast
+const page = await paymos.withdrawals.list({ status: ["completed"], limit: 20 });
+for (const item of page.items) console.log(item.withdrawalId, item.txHash, item.explorerUrl);
 
 const balances = await paymos.balances.get();
 ```
 
-Use a Payout key (`rk_test_...` or `rk_live_...`) for withdrawals. Destinations must already be whitelisted.
+Use a Payout key (`rk_test_...` or `rk_live_...`) for withdrawals. Live `rk_live_*` keys require an IP allowlist while the optional Balance withdrawal whitelist is off (once enabled on Balance, destinations must already be whitelisted). Passing `maxFee` guards against fee spikes (`409 withdrawal_fee_exceeded` with `error.actualFee` and `error.maxFee`).
 
 ## Webhooks
 

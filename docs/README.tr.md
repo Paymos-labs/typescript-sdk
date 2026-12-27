@@ -96,7 +96,7 @@ for (const item of cartInvoice.order.products ?? []) {
 
 ## İdempotans (*Idempotency*)
 
-`invoices.create` ve `withdrawals.create` istekteki `externalOrderId` değerini idempotans anahtarı olarak kullanır; `paymentChannels.create` ise (`projectId`, `externalId`) çiftini aynı şekilde kullanır. Aynı uç noktayı aynı `externalOrderId` ile tekrar çağırmak yinelenen kayıt açmak yerine mevcut kaynağı döndürür. SDK bu POST çağrılarını sizin yerinize asla yeniden denemez; dolayısıyla belirsiz bir sonuç — zaman aşımı, kopan bağlantı, gönderim sonrası çökme — **aynı** `externalOrderId` ile tekrar çağrılarak çözülür.
+`invoices.create` ve `withdrawals.create` istekteki `externalOrderId` değerini idempotans anahtarı olarak kullanır; `paymentChannels.create` ise (`projectId`, `externalId`) çiftini aynı şekilde kullanır. `withdrawals.create` tekrarda parametreleri sıkı biçimde doğrular: aynı `externalOrderId` ve birebir aynı parametrelerle yapılan tekrar HTTP `200` ile `Idempotent-Replayed: true` başlığı ve mevcut çekimi döndürür; parametreler değişirse `ConflictError` (`409 withdrawal_idempotency_conflict`, `error.existingWithdrawalId` ve `error.conflictingFields`) fırlatılır. SDK bu POST çağrılarını sizin yerinize asla yeniden denemez; dolayısıyla belirsiz bir sonuç — zaman aşımı, kopan bağlantı, gönderim sonrası çökme — **aynı** `externalOrderId` ile tekrar çağrılarak çözülür.
 
 Mantıksal sipariş başına `externalOrderId(prefix)` ile tek bir anahtar üretin, ilk çağrıdan önce kalıcı olarak kaydedin ve siparişin tüm yaşam döngüsü boyunca yeniden kullanın. Aynı siparişin yeniden çalıştırılmasında yeni bir anahtar üretmek idempotansı devre dışı bırakır ve ikinci bir işlem oluşturur — çekimlerde ikinci bir ödeme çıkışı anlamına gelir.
 
@@ -167,25 +167,73 @@ Tahmin yürüten geliştiricileri sıkça yanıltan dört ayrıntı:
 - Eksik bir `minimumDeposit` değeri "minimum yok" değil, "şu anda minimum fiyatlandırılamıyor" anlamına gelir. Bunu sıfır saymak, satıcının güncel minimumun altında kalan ve asla hesaba geçmeyecek bir yatırımı kabul etmesine yol açar.
 - `nextCursor` hiçbir öğe içermeyen bir sayfada bile **asla** boş değildir. Değerini saklayın ve sonraki yoklamada buradan devam edin. `invoices.iterate` gibi `null` olana kadar döngü kurmayın: bu döngü ya sonsuza dek döner ya da ilk sessiz sayfada durarak mutabakatın sessizce geride kalmasına yol açar. `confirmedFrom` yalnızca ilk yoklamanın alt sınırıdır — sonrasında devam etme mekanizması saklanan imleçtir.
 
+## Katalog, kurlar ve ödeme yöntemleri
+
+```ts
+// Herkese açık varlık ve ağ kataloğu — GET /v1/catalog (API anahtarı / HMAC başlığı olmadan)
+const catalog = await paymos.catalog.get();
+
+// Güncel kurlar — GET /v1/rates (Payment pk_ veya Payout rk_ anahtarı)
+const rates = await paymos.rates.get({
+  currency: ["USDT", "USDC"],
+  fiat: ["USD", "EUR"],
+});
+
+// Proje ödeme yöntemleri ve paymentWindowSeconds — GET /v1/projects/{project_id}/payment-methods (pk_ anahtarı)
+const methods = await paymos.projects.paymentMethods("prj_xxxxxxxxxxxx");
+console.log(methods.paymentWindowSeconds, methods.items.length);
+```
+
 ## Çekimler ve bakiyeler
 
 ```ts
+import { ConflictError } from "@paymos/sdk";
+
+// Uygun ağları, alt limitleri, komisyonları ve hesap limitlerini inceleyin (Payout rk_ anahtarı)
+const options = await paymos.withdrawals.options();
+
+// Çekim oluşturmadan önce durumsuz komisyon, warm/cold hedef ve engelleyici tahmini
+const estimate = await paymos.withdrawals.estimate({
+  currency: "USDT",
+  network: "TRC20",
+  destinationAddress: "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7",
+  amount: "50.00",
+});
+console.log(estimate.fee, estimate.destinationState, estimate.totalDebit, estimate.blockers);
+
 // Same rule as invoices: one stable key per payout, persisted before the call.
 const payoutId = externalOrderId("payout");
 await persistPayoutKey(payoutId);
 
-const withdrawal = await paymos.withdrawals.create({
-  destinationAddress: "TRX...whitelisted...address",
-  network: "TRC20",
-  currency: "USDT",
-  amount: "50.00",
-  externalOrderId: payoutId,
-});
+try {
+  const withdrawal = await paymos.withdrawals.create({
+    destinationAddress: "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7",
+    network: "TRC20",
+    currency: "USDT",
+    amount: "50.00",
+    externalOrderId: payoutId,
+    maxFee: "2.00", // isteğe bağlı komisyon tavanı
+  });
+  console.log(withdrawal.withdrawalId);
+} catch (error) {
+  if (error instanceof ConflictError) {
+    if (error.code === "withdrawal_fee_exceeded") {
+      console.error(error.actualFee, error.maxFee);
+    } else if (error.code === "withdrawal_idempotency_conflict") {
+      console.error(error.existingWithdrawalId, error.conflictingFields);
+    }
+  }
+  throw error;
+}
+
+// Çekim ağa yayınlandıktan sonra liste öğelerinde txHash ve explorerUrl yer alır
+const page = await paymos.withdrawals.list({ status: ["completed"], limit: 20 });
+for (const item of page.items) console.log(item.withdrawalId, item.txHash, item.explorerUrl);
 
 const balances = await paymos.balances.get();
 ```
 
-Çekimler için bir Ödeme Çıkışı (*Payout*) anahtarı (`rk_test_...` veya `rk_live_...`) kullanın. Hedef adresler önceden beyaz listeye eklenmiş olmalıdır.
+Çekimler için bir Ödeme Çıkışı (*Payout*) anahtarı (`rk_test_...` veya `rk_live_...`) kullanın. Bakiye’deki isteğe bağlı adres beyaz listesi kapalıyken canlı `rk_live_*` anahtarlarında IP izin listesi zorunludur (açıldıktan sonra hedef adresler beyaz listede olmalıdır). `maxFee` komisyon artışlarına karşı koruma sağlar (`409 withdrawal_fee_exceeded`, `error.actualFee` ve `error.maxFee`).
 
 ## Webhook'lar
 

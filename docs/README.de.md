@@ -96,7 +96,7 @@ for (const item of cartInvoice.order.products ?? []) {
 
 ## Idempotenz
 
-`invoices.create` und `withdrawals.create` verwenden `externalOrderId` der Anfrage als Idempotenzschlüssel; `paymentChannels.create` nutzt (`projectId`, `externalId`) auf dieselbe Weise. Ein erneuter Aufruf desselben Endpunkts mit derselben `externalOrderId` gibt die vorhandene Ressource zurück, statt ein Duplikat anzulegen. Das SDK wiederholt diese POST-Anfragen niemals automatisch; ein ungewisser Ausgang — Timeout, Verbindungsabbruch, Absturz nach dem Versand — wird gelöst, indem Sie den Aufruf mit **derselben** `externalOrderId` wiederholen.
+`invoices.create` und `withdrawals.create` verwenden `externalOrderId` der Anfrage als Idempotenzschlüssel; `paymentChannels.create` nutzt (`projectId`, `externalId`) auf dieselbe Weise. Bei `withdrawals.create` prüft der Server die Parameter strikt: Eine Wiederholung mit derselben `externalOrderId` und identischen Parametern liefert HTTP `200` samt `Idempotent-Replayed: true` und die bestehende Auszahlung, während abweichende Parameter `ConflictError` (`409 withdrawal_idempotency_conflict`) mit `error.existingWithdrawalId` und `error.conflictingFields` auslösen. Das SDK wiederholt diese POST-Anfragen niemals automatisch; ein ungewisser Ausgang — Timeout, Verbindungsabbruch, Absturz nach dem Versand — wird gelöst, indem Sie den Aufruf mit **derselben** `externalOrderId` wiederholen.
 
 Erzeugen Sie pro logischer Bestellung genau einmal einen Schlüssel mit `externalOrderId(prefix)`, speichern Sie ihn vor dem ersten Aufruf und verwenden Sie ihn während der gesamten Lebensdauer der Bestellung wieder. Ein neuer Schlüssel für einen Wiederholungsversuch derselben Bestellung umgeht die Idempotenz und erzeugt einen zweiten Vorgang — bei Auszahlungen eine zweite Auszahlung.
 
@@ -167,25 +167,73 @@ Vier Punkte, über die man leicht stolpert, wenn man rät:
 - Ein fehlendes `minimumDeposit` bedeutet „wir können aktuell kein Minimum nennen“, niemals „es gibt kein Minimum“. Wer es als Null interpretiert, nimmt Einzahlungen unterhalb des geltenden Minimums an, die niemals gutgeschrieben werden.
 - `nextCursor` ist **niemals** leer, auch nicht auf einer Seite ohne Einträge. Speichern Sie ihn und setzen Sie beim nächsten Poll dort fort. Iterieren Sie nicht bis `null` wie bei `invoices.iterate`: Eine solche Schleife läuft entweder endlos oder bricht bei der ersten ruhigen Seite ab und lässt den Abgleich unbemerkt zurückfallen. `confirmedFrom` ist nur die Untergrenze für den ersten Abruf — danach erfolgt die Fortsetzung ausschließlich über den gespeicherten Cursor.
 
+## Katalog, Wechselkurse und Zahlungsmethoden
+
+```ts
+// Öffentlicher Asset- und Netzwerkkatalog — GET /v1/catalog (ohne API-Key und HMAC-Header)
+const catalog = await paymos.catalog.get();
+
+// Wechselkurse — GET /v1/rates (Payment-Key pk_ oder Payout-Key rk_)
+const rates = await paymos.rates.get({
+  currency: ["USDT", "USDC"],
+  fiat: ["USD", "EUR"],
+});
+
+// Projekt-Zahlungsmethoden und paymentWindowSeconds — GET /v1/projects/{project_id}/payment-methods (pk_-Schlüssel)
+const methods = await paymos.projects.paymentMethods("prj_xxxxxxxxxxxx");
+console.log(methods.paymentWindowSeconds, methods.items.length);
+```
+
 ## Auszahlungen und Guthaben
 
 ```ts
+import { ConflictError } from "@paymos/sdk";
+
+// Verfügbare Netzwerke, Mindestbeträge, Gebühren und Limits prüfen (Payout-Key rk_)
+const options = await paymos.withdrawals.options();
+
+// Zustandslose Gebühren- und Warm/Cold-Schätzung vor der Auszahlung
+const estimate = await paymos.withdrawals.estimate({
+  currency: "USDT",
+  network: "TRC20",
+  destinationAddress: "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7",
+  amount: "50.00",
+});
+console.log(estimate.fee, estimate.destinationState, estimate.totalDebit, estimate.blockers);
+
 // Same rule as invoices: one stable key per payout, persisted before the call.
 const payoutId = externalOrderId("payout");
 await persistPayoutKey(payoutId);
 
-const withdrawal = await paymos.withdrawals.create({
-  destinationAddress: "TRX...whitelisted...address",
-  network: "TRC20",
-  currency: "USDT",
-  amount: "50.00",
-  externalOrderId: payoutId,
-});
+try {
+  const withdrawal = await paymos.withdrawals.create({
+    destinationAddress: "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7",
+    network: "TRC20",
+    currency: "USDT",
+    amount: "50.00",
+    externalOrderId: payoutId,
+    maxFee: "2.00", // optionale Gebührenobergrenze
+  });
+  console.log(withdrawal.withdrawalId);
+} catch (error) {
+  if (error instanceof ConflictError) {
+    if (error.code === "withdrawal_fee_exceeded") {
+      console.error(error.actualFee, error.maxFee);
+    } else if (error.code === "withdrawal_idempotency_conflict") {
+      console.error(error.existingWithdrawalId, error.conflictingFields);
+    }
+  }
+  throw error;
+}
+
+// Nach dem Broadcast enthalten Listeneinträge optional txHash und explorerUrl
+const page = await paymos.withdrawals.list({ status: ["completed"], limit: 20 });
+for (const item of page.items) console.log(item.withdrawalId, item.txHash, item.explorerUrl);
 
 const balances = await paymos.balances.get();
 ```
 
-Verwenden Sie für Auszahlungen einen Payout-Schlüssel (`rk_test_...` oder `rk_live_...`). Zieladressen müssen bereits auf der Whitelist stehen.
+Verwenden Sie für Auszahlungen einen Payout-Schlüssel (`rk_test_...` oder `rk_live_...`). Live-Schlüssel (`rk_live_*`) benötigen eine IP-Freigabeliste, solange die optionale Adress-Whitelist unter Balance ausgeschaltet ist (einmal aktiviert, müssen Zieladressen auf der Whitelist stehen). `maxFee` schützt vor Gebührensprüngen (`409 withdrawal_fee_exceeded` mit `error.actualFee` und `error.maxFee`).
 
 ## Webhooks
 

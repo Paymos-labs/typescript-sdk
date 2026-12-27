@@ -8,6 +8,20 @@ export function fromWire<T>(value: unknown): T {
   return mapKeys(value, (key) => key.replace(/_([a-z0-9])/g, (_, letter: string) => letter.toUpperCase())) as T;
 }
 
+export function omitNullishKeys<T extends object>(
+  value: T,
+  keys: readonly (keyof T)[],
+): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...(value as unknown as Record<string, unknown>) };
+  for (const key of keys) {
+    const name = String(key);
+    if (copy[name] === null || copy[name] === undefined) {
+      delete copy[name];
+    }
+  }
+  return copy;
+}
+
 function mapKeys(value: unknown, rename: (key: string) => string): unknown {
   if (Array.isArray(value)) return value.map((item) => mapKeys(item, rename));
   if (!isPlainObject(value)) return value;

@@ -96,7 +96,7 @@ for (const item of cartInvoice.order.products ?? []) {
 
 ## Идемпотентность
 
-`invoices.create` и `withdrawals.create` используют `externalOrderId` запроса как ключ идемпотентности; `paymentChannels.create` опирается на пару (`projectId`, `externalId`). Повторный вызов с тем же `externalOrderId` вернёт уже созданный ресурс без дубля. SDK не повторяет такие POST-запросы сам, поэтому при неопределённом исходе — таймауте, обрыве связи или падении процесса после отправки — повторите вызов с **тем же** `externalOrderId`.
+`invoices.create` и `withdrawals.create` используют `externalOrderId` запроса как ключ идемпотентности; `paymentChannels.create` опирается на пару (`projectId`, `externalId`). В `withdrawals.create` параметры при повторе проверяются строго: повтор с тем же `externalOrderId` и совпадающими параметрами вернёт HTTP `200` с заголовком `Idempotent-Replayed: true` и исходный вывод, а расхождение параметров выбросит `ConflictError` (`409 withdrawal_idempotency_conflict`) с `error.existingWithdrawalId` и `error.conflictingFields`. SDK не повторяет такие POST-запросы сам, поэтому при неопределённом исходе — таймауте, обрыве связи или падении процесса после отправки — повторите вызов с **тем же** `externalOrderId`.
 
 Создайте ключ один раз на логический заказ с помощью `externalOrderId(prefix)`, сохраните его до первого запроса и переиспользуйте на всём сроке жизни заказа. Новый ключ при повторе того же заказа обойдёт идемпотентность и создаст вторую операцию — для вывода это означает повторную отправку средств.
 
@@ -167,25 +167,73 @@ async function creditDeposit(deposit: PaymentChannelDeposit): Promise<void> {
 - Отсутствующий `minimumDeposit` означает «сейчас нельзя рассчитать минимум», а не «минимума нет». Если принять его за ноль, клиент сможет отправить пополнение ниже актуального минимума, и оно не зачислится.
 - `nextCursor` **никогда** не пустой, даже на странице без элементов. Сохраните его и продолжайте опрос с него. Не крутите цикл до `null`, как в `invoices.iterate`: такой цикл либо зависнет навечно, либо оборвётся на первой пустой странице и незаметно остановит сверку. Параметр `confirmedFrom` задаёт нижнюю границу только первого запроса — дальше продолжение идёт исключительно по сохранённому курсору.
 
+## Каталог, курсы и методы оплаты
+
+```ts
+// Публичный каталог активов и сетей — GET /v1/catalog (без API-ключа и HMAC-заголовков)
+const catalog = await paymos.catalog.get();
+
+// Актуальные курсы — GET /v1/rates (ключ pk_ или rk_)
+const rates = await paymos.rates.get({
+  currency: ["USDT", "USDC"],
+  fiat: ["USD", "EUR"],
+});
+
+// Методы оплаты проекта и paymentWindowSeconds — GET /v1/projects/{project_id}/payment-methods (ключ pk_)
+const methods = await paymos.projects.paymentMethods("prj_xxxxxxxxxxxx");
+console.log(methods.paymentWindowSeconds, methods.items.length);
+```
+
 ## Выводы и балансы
 
 ```ts
+import { ConflictError } from "@paymos/sdk";
+
+// Доступные сети, минимумы, комиссии и лимиты (ключ выплат rk_)
+const options = await paymos.withdrawals.options();
+
+// Предварительная оценка комиссии, состояния адреса (warm/cold) и блокеров
+const estimate = await paymos.withdrawals.estimate({
+  currency: "USDT",
+  network: "TRC20",
+  destinationAddress: "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7",
+  amount: "50.00",
+});
+console.log(estimate.fee, estimate.destinationState, estimate.totalDebit, estimate.blockers);
+
 // Same rule as invoices: one stable key per payout, persisted before the call.
 const payoutId = externalOrderId("payout");
 await persistPayoutKey(payoutId);
 
-const withdrawal = await paymos.withdrawals.create({
-  destinationAddress: "TRX...whitelisted...address",
-  network: "TRC20",
-  currency: "USDT",
-  amount: "50.00",
-  externalOrderId: payoutId,
-});
+try {
+  const withdrawal = await paymos.withdrawals.create({
+    destinationAddress: "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7",
+    network: "TRC20",
+    currency: "USDT",
+    amount: "50.00",
+    externalOrderId: payoutId,
+    maxFee: "2.00", // необязательный потолок комиссии
+  });
+  console.log(withdrawal.withdrawalId);
+} catch (error) {
+  if (error instanceof ConflictError) {
+    if (error.code === "withdrawal_fee_exceeded") {
+      console.error(error.actualFee, error.maxFee);
+    } else if (error.code === "withdrawal_idempotency_conflict") {
+      console.error(error.existingWithdrawalId, error.conflictingFields);
+    }
+  }
+  throw error;
+}
+
+// После отправки транзакции элементы списка содержат txHash и explorerUrl
+const page = await paymos.withdrawals.list({ status: ["completed"], limit: 20 });
+for (const item of page.items) console.log(item.withdrawalId, item.txHash, item.explorerUrl);
 
 const balances = await paymos.balances.get();
 ```
 
-Для выводов нужен ключ выплат (`rk_test_...` или `rk_live_...`), а адрес получателя должен заранее быть в белом списке.
+Для выводов нужен ключ выплат (`rk_test_...` или `rk_live_...`). Для рабочего ключа (`rk_live_*`) обязателен список IP, пока опциональный белый список адресов в «Балансе» выключен (после его включения адрес должен быть в белом списке). Поле `maxFee` защищает от роста комиссии (`409 withdrawal_fee_exceeded` с `error.actualFee` и `error.maxFee`).
 
 ## Вебхуки
 

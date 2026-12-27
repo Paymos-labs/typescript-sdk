@@ -96,7 +96,7 @@ for (const item of cartInvoice.order.products ?? []) {
 
 ## Idempotencia
 
-`invoices.create` y `withdrawals.create` utilizan `externalOrderId` de la solicitud como clave de idempotencia; `paymentChannels.create` usa (`projectId`, `externalId`) del mismo modo. Volver a llamar al mismo endpoint con el mismo `externalOrderId` devuelve el recurso existente en lugar de crear un duplicado. El SDK nunca reintenta estos POST automáticamente, por lo que ante un resultado incierto —tiempo de espera agotado, caída de conexión o fallo tras el envío— debes volver a llamar con el **mismo** `externalOrderId`.
+`invoices.create` y `withdrawals.create` utilizan `externalOrderId` de la solicitud como clave de idempotencia; `paymentChannels.create` usa (`projectId`, `externalId`) del mismo modo. En `withdrawals.create`, la repetición valida estrictamente los parámetros: repetir el mismo `externalOrderId` con parámetros idénticos devuelve HTTP `200` con `Idempotent-Replayed: true` y el retiro existente, mientras que cambiar parámetros bajo el mismo `externalOrderId` lanza `ConflictError` (`409 withdrawal_idempotency_conflict`) con `error.existingWithdrawalId` y `error.conflictingFields`. El SDK nunca reintenta estos POST automáticamente, por lo que ante un resultado incierto —tiempo de espera agotado, caída de conexión o fallo tras el envío— debes volver a llamar con el **mismo** `externalOrderId`.
 
 Genera una clave una sola vez por pedido lógico con `externalOrderId(prefix)`, persístela antes de la primera llamada y reutilízala durante todo el ciclo de vida del pedido. Generar una clave nueva al reintentar el mismo pedido elude la idempotencia y crea una segunda operación —en retiros, un segundo desembolso—.
 
@@ -167,25 +167,73 @@ Cuatro detalles que suelen causar problemas a quien asume sin comprobar:
 - Un `minimumDeposit` ausente significa "no podemos cotizar un mínimo en este momento", nunca "no hay mínimo". Tratar su ausencia como cero hace que el comercio acepte un depósito por debajo del mínimo activo que nunca se acreditará.
 - `nextCursor` **nunca** está vacío, ni siquiera en una página sin elementos. Guárdalo y reanuda desde ahí en el siguiente sondeo. No hagas un bucle hasta que sea `null` como con `invoices.iterate`: ese bucle o gira indefinidamente o se detiene en la primera página vacía dejando la conciliación atrasada en silencio. `confirmedFrom` es únicamente el límite inferior del primer sondeo; después, el cursor guardado es el mecanismo de reanudación.
 
+## Catálogo, tipos de cambio y métodos de pago
+
+```ts
+// Catálogo público de activos y redes — GET /v1/catalog (sin clave API ni cabeceras HMAC)
+const catalog = await paymos.catalog.get();
+
+// Tipos de cambio — GET /v1/rates (clave Payment pk_ o Payout rk_)
+const rates = await paymos.rates.get({
+  currency: ["USDT", "USDC"],
+  fiat: ["USD", "EUR"],
+});
+
+// Métodos de pago del proyecto y paymentWindowSeconds — GET /v1/projects/{project_id}/payment-methods (clave pk_)
+const methods = await paymos.projects.paymentMethods("prj_xxxxxxxxxxxx");
+console.log(methods.paymentWindowSeconds, methods.items.length);
+```
+
 ## Retiros y saldos
 
 ```ts
+import { ConflictError } from "@paymos/sdk";
+
+// Consultar redes disponibles, mínimos, comisiones y límites (clave Payout rk_)
+const options = await paymos.withdrawals.options();
+
+// Estimación sin estado de comisión, destino warm/cold y bloqueos antes de retirar
+const estimate = await paymos.withdrawals.estimate({
+  currency: "USDT",
+  network: "TRC20",
+  destinationAddress: "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7",
+  amount: "50.00",
+});
+console.log(estimate.fee, estimate.destinationState, estimate.totalDebit, estimate.blockers);
+
 // Same rule as invoices: one stable key per payout, persisted before the call.
 const payoutId = externalOrderId("payout");
 await persistPayoutKey(payoutId);
 
-const withdrawal = await paymos.withdrawals.create({
-  destinationAddress: "TRX...whitelisted...address",
-  network: "TRC20",
-  currency: "USDT",
-  amount: "50.00",
-  externalOrderId: payoutId,
-});
+try {
+  const withdrawal = await paymos.withdrawals.create({
+    destinationAddress: "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7",
+    network: "TRC20",
+    currency: "USDT",
+    amount: "50.00",
+    externalOrderId: payoutId,
+    maxFee: "2.00", // límite máximo de comisión opcional
+  });
+  console.log(withdrawal.withdrawalId);
+} catch (error) {
+  if (error instanceof ConflictError) {
+    if (error.code === "withdrawal_fee_exceeded") {
+      console.error(error.actualFee, error.maxFee);
+    } else if (error.code === "withdrawal_idempotency_conflict") {
+      console.error(error.existingWithdrawalId, error.conflictingFields);
+    }
+  }
+  throw error;
+}
+
+// Los elementos de withdrawals.list incluyen txHash y explorerUrl opcionales al difundirse
+const page = await paymos.withdrawals.list({ status: ["completed"], limit: 20 });
+for (const item of page.items) console.log(item.withdrawalId, item.txHash, item.explorerUrl);
 
 const balances = await paymos.balances.get();
 ```
 
-Usa una clave Payout (`rk_test_...` o `rk_live_...`) para retiros. Las direcciones de destino deben estar previamente en la lista blanca.
+Usa una clave Payout (`rk_test_...` o `rk_live_...`) para retiros. Las claves Live (`rk_live_*`) exigen lista de IP permitidas mientras la lista blanca opcional de Saldo esté desactivada (si la activas, los destinos deben estar en la lista blanca). `maxFee` protege frente a subidas de comisión (`409 withdrawal_fee_exceeded` con `error.actualFee` y `error.maxFee`).
 
 ## Webhooks
 

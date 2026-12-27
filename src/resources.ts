@@ -1,13 +1,16 @@
 import type { HttpClient } from "./http.js";
 import { buildQuery, encodePathSegment } from "./signing.js";
-import { toWire } from "./wire.js";
+import { omitNullishKeys, toWire } from "./wire.js";
 import type {
   Balance,
+  Catalog,
   ConfirmPaymentParams,
   CreateInvoiceParams,
   CreatePaymentChannelParams,
   CreateWithdrawalParams,
   CursorPage,
+  EstimateWithdrawalParams,
+  GetRatesParams,
   Invoice,
   InvoiceListItem,
   InvoiceProduct,
@@ -18,13 +21,17 @@ import type {
   PaymentChannel,
   PaymentChannelDeposit,
   PaymentChannelDepositFeedPage,
+  ProjectPaymentMethods,
+  Rates,
   ReadPaymentChannelDepositsParams,
   Refund,
   RefundListPage,
   RefundMode,
   SimulateDepositParams,
   Withdrawal,
+  WithdrawalEstimate,
   WithdrawalListItem,
+  WithdrawalOptions,
 } from "./types.js";
 
 export class InvoicesResource {
@@ -79,8 +86,20 @@ export class InvoicesResource {
 export class WithdrawalsResource {
   constructor(private readonly http: HttpClient) {}
 
+  options(): Promise<WithdrawalOptions> {
+    return this.http.request("GET", "/v1/withdrawals/options");
+  }
+
+  estimate(params: EstimateWithdrawalParams): Promise<WithdrawalEstimate> {
+    return this.http.request(
+      "POST",
+      "/v1/withdrawals/estimate",
+      omitNullishKeys(params, ["destinationAddress", "amount"]),
+    );
+  }
+
   create(params: CreateWithdrawalParams): Promise<Withdrawal> {
-    return this.http.request("POST", "/v1/withdrawals", params);
+    return this.http.request("POST", "/v1/withdrawals", omitNullishKeys(params, ["maxFee"]));
   }
 
   get(withdrawalId: string): Promise<Withdrawal> {
@@ -236,6 +255,34 @@ export class SystemResource {
 
   time(): Promise<{ serverTime: number }> {
     return this.http.request("GET", "/v1/time");
+  }
+}
+
+export class CatalogResource {
+  constructor(private readonly http: HttpClient) {}
+
+  /** Fetch the public asset catalog anonymously without HMAC signing headers. */
+  get(): Promise<Catalog> {
+    return this.http.request("GET", "/v1/catalog", undefined, "", false);
+  }
+}
+
+export class RatesResource {
+  constructor(private readonly http: HttpClient) {}
+
+  get(params: GetRatesParams = {}): Promise<Rates> {
+    return this.http.request("GET", "/v1/rates", undefined, buildQuery(toWire(params) as Record<string, unknown>));
+  }
+}
+
+export class ProjectsResource {
+  constructor(private readonly http: HttpClient) {}
+
+  paymentMethods(projectId: string): Promise<ProjectPaymentMethods> {
+    if (typeof projectId !== "string" || projectId.trim() === "") {
+      throw new TypeError("projectId must be a non-empty string.");
+    }
+    return this.http.request("GET", `/v1/projects/${encodePathSegment(projectId)}/payment-methods`);
   }
 }
 

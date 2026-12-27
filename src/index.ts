@@ -2,9 +2,12 @@ import { randomUUID } from "node:crypto";
 import { HttpClient, type ClientOptions } from "./http.js";
 import {
   BalancesResource,
+  CatalogResource,
   InvoicesResource,
   PaymentChannelDepositsResource,
   PaymentChannelsResource,
+  ProjectsResource,
+  RatesResource,
   RefundsResource,
   SystemResource,
   WithdrawalsResource,
@@ -18,6 +21,9 @@ export class Paymos {
   readonly paymentChannelDeposits: PaymentChannelDepositsResource;
   readonly balances: BalancesResource;
   readonly system: SystemResource;
+  readonly catalog: CatalogResource;
+  readonly rates: RatesResource;
+  readonly projects: ProjectsResource;
 
   constructor(options: ClientOptions) {
     const http = new HttpClient(options);
@@ -28,6 +34,9 @@ export class Paymos {
     this.paymentChannelDeposits = new PaymentChannelDepositsResource(http);
     this.balances = new BalancesResource(http);
     this.system = new SystemResource(http);
+    this.catalog = new CatalogResource(http);
+    this.rates = new RatesResource(http);
+    this.projects = new ProjectsResource(http);
   }
 }
 
@@ -39,6 +48,18 @@ export function externalOrderId(prefix = "order"): string {
 }
 
 export type { ClientOptions, RetryOptions } from "./http.js";
+export {
+  BalancesResource,
+  CatalogResource,
+  InvoicesResource,
+  PaymentChannelDepositsResource,
+  PaymentChannelsResource,
+  ProjectsResource,
+  RatesResource,
+  RefundsResource,
+  SystemResource,
+  WithdrawalsResource,
+} from "./resources.js";
 export * from "./errors.js";
 export * from "./signing.js";
 export * from "./types.js";

@@ -40,6 +40,23 @@ export type NetworkCode =
   | "PLASMA"
   | (string & {});
 
+export type CatalogAvailabilityStatus = "available" | "paused" | "unsupported" | (string & {});
+
+export type MethodAvailabilityStatus = "available" | "paused" | (string & {});
+
+export type WithdrawalDestinationState = "warm" | "cold" | "unknown" | (string & {});
+
+export type WithdrawalBlocker =
+  | "outbound_frozen"
+  | "merchant_suspended"
+  | "network_paused"
+  | "withdrawal_network_unavailable"
+  | "ip_allowlist_required"
+  | "whitelist_required"
+  | "withdrawal_quota_exceeded"
+  | "insufficient_balance"
+  | (string & {});
+
 export type InvoiceEventType =
   | "invoice.awaiting_payment"
   | "invoice.confirming"
@@ -201,6 +218,7 @@ export interface CreateWithdrawalParams {
   currency: string;
   amount: string;
   externalOrderId: string;
+  maxFee?: string | null;
 }
 
 export interface Withdrawal {
@@ -222,7 +240,117 @@ export interface Withdrawal {
   cancelledAt?: number;
 }
 
-export type WithdrawalListItem = Omit<Withdrawal, "txHash" | "explorerUrl">;
+export type WithdrawalListItem = Withdrawal;
+
+export interface CatalogItem {
+  currency: string;
+  network: NetworkCode;
+  chainId: number;
+  tokenDecimals: number;
+  withdrawalAmountPrecision: number;
+  contractAddress?: string | null;
+  depositStatus: CatalogAvailabilityStatus;
+  withdrawalStatus: CatalogAvailabilityStatus;
+  minDeposit?: string | null;
+  minWithdrawal?: string | null;
+}
+
+export interface Catalog {
+  minInvoiceUsd: string;
+  maxInvoiceUsd: string;
+  fiatCurrencies: string[];
+  items: CatalogItem[];
+}
+
+export interface GetRatesParams {
+  currency?: string | string[];
+  fiat?: string | string[];
+}
+
+export interface RateItem {
+  currency: string;
+  fiat: string;
+  rate: string;
+  asOf: number;
+}
+
+export interface Rates {
+  items: RateItem[];
+}
+
+export interface ProjectPaymentMethodItem {
+  currency: string;
+  network: NetworkCode;
+  chainId: number;
+  tokenDecimals: number;
+  contractAddress?: string | null;
+  status: MethodAvailabilityStatus;
+  minDeposit?: string | null;
+}
+
+export interface ProjectPaymentMethods {
+  projectId: string;
+  isTest: boolean;
+  minInvoiceUsd: string;
+  maxInvoiceUsd: string;
+  maxDepositUsd?: string | null;
+  customerFeePercent: number;
+  paymentWindowSeconds: number;
+  fiatCurrencies: string[];
+  items: ProjectPaymentMethodItem[];
+}
+
+export interface WithdrawalOptionItem {
+  currency: string;
+  network: NetworkCode;
+  chainId: number;
+  tokenDecimals: number;
+  withdrawalAmountPrecision: number;
+  status: MethodAvailabilityStatus;
+  minAmount?: string | null;
+  fee?: string | null;
+  coldDestinationFee?: string | null;
+}
+
+export interface WithdrawalLimits {
+  maxAmountUsd?: string | null;
+  maxActive?: number | null;
+  freeSlots?: number | null;
+  whitelistRequired: boolean;
+}
+
+export interface WithdrawalOptions {
+  isTest: boolean;
+  items: WithdrawalOptionItem[];
+  limits: WithdrawalLimits;
+}
+
+export interface EstimateWithdrawalParams {
+  currency: string;
+  network: NetworkCode;
+  destinationAddress?: string | null;
+  amount?: string | null;
+}
+
+export interface WithdrawalEstimate {
+  currency: string;
+  network: NetworkCode;
+  tokenDecimals: number;
+  withdrawalAmountPrecision: number;
+  minAmount: string;
+  fee: string;
+  coldDestinationFee?: string | null;
+  destinationState: WithdrawalDestinationState;
+  pricedBlind: boolean;
+  binding: boolean;
+  estimatedAt: number;
+  amount?: string | null;
+  recipientAmount?: string | null;
+  totalDebit?: string | null;
+  availableBalance: string;
+  sufficientBalance?: boolean | null;
+  blockers: WithdrawalBlocker[];
+}
 
 export interface ListWithdrawalsParams {
   limit?: number;
@@ -415,6 +543,10 @@ export interface ProblemDetails {
   field?: string | null;
   errors?: ProblemError[];
   traceId?: string;
+  actualFee?: string | null;
+  maxFee?: string | null;
+  existingWithdrawalId?: string | null;
+  conflictingFields?: string[] | null;
 }
 
 export interface WebhookEvent<T = unknown> {
