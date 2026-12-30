@@ -83,6 +83,7 @@ export class HttpClient {
         const requestInit: RequestInit = {
           method,
           headers,
+          redirect: "manual",
           signal: controller.signal,
         };
         if (body !== "") requestInit.body = body;
@@ -130,15 +131,62 @@ export class HttpClient {
 }
 
 // The API secret signs every request, so the base URL decides whether that credential can be
-// read off the wire. HTTPS is the only acceptable answer in production; plain HTTP is allowed
-// solely against a loopback host, which is what a local integration test points at. Mirrors the
-// Rust SDK's validate_base_url: the same rule, worded the same way, in every language.
+// read off the wire and whether the signed path matches the request target. HTTPS is the only
+// acceptable answer in production; plain HTTP is allowed solely against a loopback host, which
+// is what a local integration test points at. Mirrors the Rust SDK's validate_base_url.
+function hasForbiddenBaseUrlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (
+      code <= 0x20 ||
+      code === 0x7f ||
+      code === 0x25 || // %
+      code === 0x3f || // ?
+      code === 0x23 || // #
+      code === 0x40 || // @
+      code === 0x5c    // \
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function normalizeBaseUrl(value: string): string {
+  if (hasForbiddenBaseUrlChar(value)) {
+    throw new ConfigurationError(
+      "baseUrl must contain only scheme and authority without userinfo, query, fragment, or percent-encoding.",
+    );
+  }
+  if (!/^https?:\/\//i.test(value)) {
+    throw new ConfigurationError("baseUrl must use HTTPS (HTTP is allowed only for loopback tests).");
+  }
+  const rest = value.slice(value.indexOf("://") + 3);
+  const slashIndex = rest.indexOf("/");
+  const rawAuthority = slashIndex === -1 ? rest : rest.slice(0, slashIndex);
+  const rawPath = slashIndex === -1 ? "" : rest.slice(slashIndex);
+  if (rawAuthority === "" || rawAuthority.endsWith(":")) {
+    throw new ConfigurationError("baseUrl must contain a non-empty host.");
+  }
+  if (rawPath !== "" && rawPath !== "/") {
+    throw new ConfigurationError("baseUrl must contain only scheme and authority without a path.");
+  }
+
   let url: URL;
   try {
     url = new URL(value);
   } catch {
     throw new ConfigurationError("baseUrl is not a valid URL.");
+  }
+  if (
+    url.hostname === "" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.search !== "" ||
+    url.hash !== "" ||
+    url.pathname !== "/"
+  ) {
+    throw new ConfigurationError("baseUrl must contain only scheme and authority.");
   }
   const host = url.hostname.toLowerCase();
   const loopback = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";

@@ -45,7 +45,7 @@ export class InvoicesResource {
   }
 
   get(invoiceId: string): Promise<Invoice> {
-    return this.http.request("GET", `/v1/invoices/${encodePathSegment(invoiceId)}`);
+    return this.http.request("GET", `/v1/invoices/${assertId(invoiceId, "invoiceId")}`);
   }
 
   list(params: ListInvoicesParams = {}): Promise<CursorPage<InvoiceListItem>> {
@@ -68,16 +68,17 @@ export class InvoicesResource {
   }
 
   cancel(invoiceId: string, reason: string): Promise<Invoice> {
+    const encodedId = assertId(invoiceId, "invoiceId");
     assertReason(reason);
-    return this.http.request("POST", `/v1/invoices/${encodePathSegment(invoiceId)}/cancel`, { reason });
+    return this.http.request("POST", `/v1/invoices/${encodedId}/cancel`, { reason });
   }
 
   confirmPayment(invoiceId: string, params: ConfirmPaymentParams): Promise<Invoice> {
-    return this.http.request("POST", `/v1/invoices/${encodePathSegment(invoiceId)}/confirm-payment`, params);
+    return this.http.request("POST", `/v1/invoices/${assertId(invoiceId, "invoiceId")}/confirm-payment`, params);
   }
 
   simulatePayment(invoiceId: string, stage: "paid" | "overpaid" | "underpay" | "cancel" | "paid_late"): Promise<Invoice> {
-    return this.http.request("POST", `/v1/sandbox/invoices/${encodePathSegment(invoiceId)}/simulate-payment`, {
+    return this.http.request("POST", `/v1/sandbox/invoices/${assertId(invoiceId, "invoiceId")}/simulate-payment`, {
       stage,
     });
   }
@@ -103,7 +104,7 @@ export class WithdrawalsResource {
   }
 
   get(withdrawalId: string): Promise<Withdrawal> {
-    return this.http.request("GET", `/v1/withdrawals/${encodePathSegment(withdrawalId)}`);
+    return this.http.request("GET", `/v1/withdrawals/${assertId(withdrawalId, "withdrawalId")}`);
   }
 
   list(params: ListWithdrawalsParams = {}): Promise<CursorPage<WithdrawalListItem>> {
@@ -126,14 +127,15 @@ export class WithdrawalsResource {
   }
 
   cancel(withdrawalId: string, reason: string): Promise<Withdrawal> {
+    const encodedId = assertId(withdrawalId, "withdrawalId");
     assertReason(reason);
-    return this.http.request("POST", `/v1/withdrawals/${encodePathSegment(withdrawalId)}/cancel`, { reason });
+    return this.http.request("POST", `/v1/withdrawals/${encodedId}/cancel`, { reason });
   }
 
   simulateCompletion(withdrawalId: string): Promise<Withdrawal> {
     return this.http.request(
       "POST",
-      `/v1/sandbox/withdrawals/${encodePathSegment(withdrawalId)}/simulate-completion`,
+      `/v1/sandbox/withdrawals/${assertId(withdrawalId, "withdrawalId")}/simulate-completion`,
     );
   }
 }
@@ -146,12 +148,13 @@ export class RefundsResource {
   }
 
   get(refundId: string): Promise<Refund> {
-    return this.http.request("GET", `/v1/refunds/${encodePathSegment(refundId)}`);
+    return this.http.request("GET", `/v1/refunds/${assertId(refundId, "refundId")}`);
   }
 
   simulate(refundId: string, status: string): Promise<Refund> {
+    const encodedId = assertId(refundId, "refundId");
     if (!["completed", "failed", "cancelled"].includes(status)) throw new TypeError("Invalid terminal refund status.");
-    return this.http.request("POST", `/v1/sandbox/refunds/${encodePathSegment(refundId)}/simulate`, { status });
+    return this.http.request("POST", `/v1/sandbox/refunds/${encodedId}/simulate`, { status });
   }
 
   list(params: ListRefundsParams = {}): Promise<RefundListPage> {
@@ -172,7 +175,7 @@ export class PaymentChannelsResource {
   }
 
   get(paymentChannelId: string): Promise<PaymentChannel> {
-    return this.http.request("GET", `/v1/payment-channels/${encodePathSegment(paymentChannelId)}`);
+    return this.http.request("GET", `/v1/payment-channels/${assertId(paymentChannelId, "paymentChannelId")}`);
   }
 
   list(params: ListPaymentChannelsParams = {}): Promise<CursorPage<PaymentChannel>> {
@@ -202,18 +205,18 @@ export class PaymentChannelsResource {
 
   /** Returns the updated channel — block is not a void call. */
   block(paymentChannelId: string): Promise<PaymentChannel> {
-    return this.http.request("POST", `/v1/payment-channels/${encodePathSegment(paymentChannelId)}/block`);
+    return this.http.request("POST", `/v1/payment-channels/${assertId(paymentChannelId, "paymentChannelId")}/block`);
   }
 
   unblock(paymentChannelId: string): Promise<PaymentChannel> {
-    return this.http.request("POST", `/v1/payment-channels/${encodePathSegment(paymentChannelId)}/unblock`);
+    return this.http.request("POST", `/v1/payment-channels/${assertId(paymentChannelId, "paymentChannelId")}/unblock`);
   }
 
   /** Sandbox only — a production credential gets an error, not a deposit. */
   simulateDeposit(paymentChannelId: string, params: SimulateDepositParams): Promise<PaymentChannelDeposit> {
     return this.http.request(
       "POST",
-      `/v1/sandbox/payment-channels/${encodePathSegment(paymentChannelId)}/simulate-deposit`,
+      `/v1/sandbox/payment-channels/${assertId(paymentChannelId, "paymentChannelId")}/simulate-deposit`,
       params,
     );
   }
@@ -223,7 +226,7 @@ export class PaymentChannelDepositsResource {
   constructor(private readonly http: HttpClient) {}
 
   get(depositId: string): Promise<PaymentChannelDeposit> {
-    return this.http.request("GET", `/v1/payment-channel-deposits/${encodePathSegment(depositId)}`);
+    return this.http.request("GET", `/v1/payment-channel-deposits/${assertId(depositId, "depositId")}`);
   }
 
   /**
@@ -253,8 +256,9 @@ export class BalancesResource {
 export class SystemResource {
   constructor(private readonly http: HttpClient) {}
 
+  /** Fetch server time anonymously without HMAC signing headers. */
   time(): Promise<{ serverTime: number }> {
-    return this.http.request("GET", "/v1/time");
+    return this.http.request("GET", "/v1/time", undefined, "", false);
   }
 }
 
@@ -279,11 +283,22 @@ export class ProjectsResource {
   constructor(private readonly http: HttpClient) {}
 
   paymentMethods(projectId: string): Promise<ProjectPaymentMethods> {
-    if (typeof projectId !== "string" || projectId.trim() === "") {
-      throw new TypeError("projectId must be a non-empty string.");
-    }
-    return this.http.request("GET", `/v1/projects/${encodePathSegment(projectId)}/payment-methods`);
+    return this.http.request("GET", `/v1/projects/${assertId(projectId, "projectId")}/payment-methods`);
   }
+}
+
+function assertId(value: string, name: string): string {
+  if (typeof value !== "string") {
+    throw new TypeError(`${name} must be a non-empty string.`);
+  }
+  const trimmed = value.trim();
+  if (trimmed === "") {
+    throw new TypeError(`${name} must be a non-empty string.`);
+  }
+  if (trimmed === "." || trimmed === "..") {
+    throw new TypeError(`${name} must not be a dot path segment.`);
+  }
+  return encodePathSegment(value);
 }
 
 function assertReason(reason: string): void {

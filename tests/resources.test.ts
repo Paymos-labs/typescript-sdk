@@ -79,6 +79,65 @@ describe("resource routes", () => {
       ["GET", "https://api.paymos.io/v1/balances", null],
       ["GET", "https://api.paymos.io/v1/time", null],
     ]);
+
+    // C8-07: GET /v1/time must be sent anonymously without HMAC signing headers.
+    const timeInit = fetchMock.mock.calls.at(-1)?.[1];
+    const timeHeaders = new Headers(timeInit?.headers);
+    expect(timeHeaders.get("authorization")).toBeNull();
+    expect(timeHeaders.get("x-request-timestamp")).toBeNull();
+    expect(timeHeaders.get("accept")).toBe("application/json");
+  });
+
+  it("rejects empty or whitespace IDs before sending any HTTP request (C8-02)", () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    const client = new Paymos({ apiKey: "pk_test_key", apiSecret: "sk_test_secret", fetch: fetchMock });
+
+    for (const blank of ["", "   ", "\t\n"]) {
+      expect(() => client.invoices.get(blank)).toThrow(TypeError);
+      expect(() => client.invoices.cancel(blank, "reason")).toThrow(TypeError);
+      expect(() => client.invoices.confirmPayment(blank, { currency: "USDT", network: "TRC20" })).toThrow(TypeError);
+      expect(() => client.invoices.simulatePayment(blank, "paid")).toThrow(TypeError);
+      expect(() => client.withdrawals.get(blank)).toThrow(TypeError);
+      expect(() => client.withdrawals.cancel(blank, "reason")).toThrow(TypeError);
+      expect(() => client.withdrawals.simulateCompletion(blank)).toThrow(TypeError);
+      expect(() => client.refunds.get(blank)).toThrow(TypeError);
+      expect(() => client.refunds.simulate(blank, "completed")).toThrow(TypeError);
+      expect(() => client.paymentChannels.get(blank)).toThrow(TypeError);
+      expect(() => client.paymentChannels.block(blank)).toThrow(TypeError);
+      expect(() => client.paymentChannels.unblock(blank)).toThrow(TypeError);
+      expect(() =>
+        client.paymentChannels.simulateDeposit(blank, { amount: "10.00", currency: "USDT", network: "TRC20" }),
+      ).toThrow(TypeError);
+      expect(() => client.paymentChannelDeposits.get(blank)).toThrow(TypeError);
+      expect(() => client.projects.paymentMethods(blank)).toThrow(TypeError);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects '.' and '..' dot-segment IDs before sending any HTTP request (R9-A4-05)", () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    const client = new Paymos({ apiKey: "pk_test_key", apiSecret: "sk_test_secret", fetch: fetchMock });
+
+    for (const dotId of [".", "..", " . ", " .. ", "\t..\n"]) {
+      expect(() => client.invoices.get(dotId)).toThrow(TypeError);
+      expect(() => client.invoices.cancel(dotId, "reason")).toThrow(TypeError);
+      expect(() => client.invoices.confirmPayment(dotId, { currency: "USDT", network: "TRC20" })).toThrow(TypeError);
+      expect(() => client.invoices.simulatePayment(dotId, "paid")).toThrow(TypeError);
+      expect(() => client.withdrawals.get(dotId)).toThrow(TypeError);
+      expect(() => client.withdrawals.cancel(dotId, "reason")).toThrow(TypeError);
+      expect(() => client.withdrawals.simulateCompletion(dotId)).toThrow(TypeError);
+      expect(() => client.refunds.get(dotId)).toThrow(TypeError);
+      expect(() => client.refunds.simulate(dotId, "completed")).toThrow(TypeError);
+      expect(() => client.paymentChannels.get(dotId)).toThrow(TypeError);
+      expect(() => client.paymentChannels.block(dotId)).toThrow(TypeError);
+      expect(() => client.paymentChannels.unblock(dotId)).toThrow(TypeError);
+      expect(() =>
+        client.paymentChannels.simulateDeposit(dotId, { amount: "10.00", currency: "USDT", network: "TRC20" }),
+      ).toThrow(TypeError);
+      expect(() => client.paymentChannelDeposits.get(dotId)).toThrow(TypeError);
+      expect(() => client.projects.paymentMethods(dotId)).toThrow(TypeError);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("rejects invalid local guards before sending a request", async () => {

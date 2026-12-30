@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { Paymos, RateLimitError } from "../src/index.js";
+import { ApiError, ConfigurationError, Paymos, RateLimitError } from "../src/index.js";
 
 describe("Paymos client", () => {
   it("signs the exact list query and returns a cursor page", async () => {
@@ -112,5 +112,107 @@ describe("Paymos client", () => {
     for await (const invoice of client.invoices.iterate({}, 2)) ids.push(invoice.invoiceId);
     expect(ids).toEqual(["inv_1", "inv_2"]);
     expect(fetchMock.mock.calls[1]?.[0]).toBe("https://api.paymos.io/v1/invoices?cursor=next");
+  });
+
+  it("disables automatic redirects via redirect: 'manual' and surfaces 3xx as ApiError (C8-03)", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(null, {
+        status: 307,
+        headers: { location: "https://evil.example/v1/invoices" },
+      }),
+    );
+    const client = new Paymos({
+      apiKey: "pk_test_key",
+      apiSecret: "sk_test_secret",
+      fetch: fetchMock,
+      retry: false,
+    });
+
+    const caught = await client.invoices.get("inv_1").catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(ApiError);
+    expect((caught as ApiError).status).toBe(307);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[1]?.redirect).toBe("manual");
+  });
+
+  it("enforces canonical rust-sdk baseUrl origin validation (R10-A5-06)", async () => {
+    const validCases: Array<[string, string]> = [
+      ["https://api.paymos.io", "https://api.paymos.io"],
+      ["https://api.paymos.io/", "https://api.paymos.io"],
+      ["https://sandbox.paymos.io:8443/", "https://sandbox.paymos.io:8443"],
+      ["http://localhost:8080", "http://localhost:8080"],
+      ["http://localhost:8080/", "http://localhost:8080"],
+      ["http://127.0.0.1:8080", "http://127.0.0.1:8080"],
+      ["http://127.0.0.1:8080/", "http://127.0.0.1:8080"],
+      ["http://[::1]:8080", "http://[::1]:8080"],
+      ["http://[::1]:8080/", "http://[::1]:8080"],
+    ];
+
+    for (const [input, expectedBase] of validCases) {
+      const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(JSON.stringify({ server_time: 1_700_000_000 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      const client = new Paymos({
+        apiKey: "pk_test_key",
+        apiSecret: "sk_test_secret",
+        baseUrl: input,
+        fetch: fetchMock,
+        retry: false,
+      });
+      await client.system.time();
+      expect(fetchMock.mock.calls[0]?.[0]).toBe(`${expectedBase}/v1/time`);
+    }
+
+    const invalidUrls = [
+      "",
+      "   ",
+      "http://api.paymos.io",
+      "http://example.com:8080",
+      "ftp://api.paymos.io",
+      "https://",
+      "https://:443",
+      "https://api.paymos.io:",
+      "https:api.paymos.io",
+      "https://api.paymos.io/v1",
+      "https://api.paymos.io/proxy",
+      "https://api.paymos.io//",
+      "https://api.paymos.io///",
+      "http://127.0.0.1:8080/v1",
+      "http://127.0.0.1:8080///",
+      "https://api.paymos.io/.",
+      "https://api.paymos.io/a/..",
+      "https://api.paymos.io?foo=bar",
+      "https://api.paymos.io/?foo=bar",
+      "https://api.paymos.io?",
+      "https://api.paymos.io#frag",
+      "https://api.paymos.io/#frag",
+      "https://api.paymos.io#",
+      "https://user:pass@api.paymos.io",
+      "https://user@api.paymos.io",
+      "https://:pass@api.paymos.io",
+      "https://@api.paymos.io",
+      "http://user:pass@127.0.0.1:8080",
+      "https://%6c%6f%63%61%6c%68%6f%73%74",
+      "http://%6c%6f%63%61%6c%68%6f%73%74:8080",
+      "https://api.paymos.io%2e",
+      "http://[::1%25eth0]:8080",
+      "https://api.paymos.io\\v1",
+      "https://api.paymos.io\r\n",
+    ];
+
+    for (const badUrl of invalidUrls) {
+      expect(
+        () =>
+          new Paymos({
+            apiKey: "pk_test_key",
+            apiSecret: "sk_test_secret",
+            baseUrl: badUrl,
+          }),
+        `Expected rejection for ${JSON.stringify(badUrl)}`,
+      ).toThrow(ConfigurationError);
+    }
   });
 });
